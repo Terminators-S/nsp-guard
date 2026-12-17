@@ -1,0 +1,259 @@
+name: Multi-Engine Cloud Virus Scanner
+
+on:
+  repository_dispatch:
+    types: [scan_file]
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: "Only validate dependencies and test suite; do not scan or contact Telegram"
+        type: boolean
+        default: false
+        required: false
+      file_id:
+        description: "Telegram File ID"
+        required: false
+      chat_id:
+        description: "Telegram Chat ID"
+        required: false
+      file_name:
+        description: "Original File Name"
+        required: false
+        default: "scanned_file"
+      message_id:
+        description: "Telegram Message ID"
+        required: false
+      status_msg_id:
+        description: "Telegram Progress Message ID"
+        required: false
+      scan_id:
+        description: "Unique Scan ID"
+        required: false
+      archive_password:
+        description: "Archive Decryption Password"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Scanner Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Pre-Built Python Venv Cache
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: siscan-venv-py311-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Python Dependencies (with auto-retry on cache miss)
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          for attempt in 1 2 3; do
+            if .venv/bin/python -m pip install --prefer-binary cryptg -r requirements.txt; then
+              exit 0
+            fi
+            echo "pip install failed (attempt $attempt/3), retrying in $((attempt * 3))s..."
+            sleep $((attempt * 3))
+          done
+          exit 1
+
+      - name: Ensure RAR5 Archive Extractor Available (best-effort)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_only != true }}
+        continue-on-error: true
+        run: |
+          if ! command -v unrar >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq unrar 7zip-rar || true
+          fi
+
+      - name: Validate Scanner Runtime Dependencies
+        run: |
+          .venv/bin/python -c "import aiohttp, telethon, cryptg, yara, pefile, oletools, requests; from scanner.pipeline import scan_file_pipeline; print('Scanner cloud dependencies OK')"
+
+      - name: Verify Scanner Test Suite (verify_only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_only == true }}
+        run: |
+          .venv/bin/python -m unittest discover -s tests -p 'test_progress_reporting.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_community_guard.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_archive_extractor.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_report_ui.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_scan_safety.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_unknown_executable_accuracy.py' -q
+          .venv/bin/python -m unittest discover -s tests -p 'test_enhanced_detection_and_reliability.py' -q
+
+      - name: Restore Offline Threat Feeds DB Cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_only != true }}
+        id: feeds-cache
+        uses: actions/cache@v4
+        with:
+          path: .feeds
+          key: siscan-feeds-${{ github.run_id }}
+          restore-keys: |
+            siscan-feeds-
+
+      - name: Refresh Offline Threat Feeds DB (best-effort)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_only != true }}
+        continue-on-error: true
+        env:
+          MALWAREBAZAAR_API_KEY: ${{ secrets.MALWAREBAZAAR_API_KEY }}
+          NSP_THREAT_FEEDS_DB: ${{ github.workspace }}/.feeds/threat_feeds.db
+        run: |
+          mkdir -p .feeds
+          if [ ! -f ".feeds/threat_feeds.db" ] || [ -n "$(find .feeds/threat_feeds.db -mmin +360 2>/dev/null)" ]; then
+            timeout 25 .venv/bin/python sync_feeds.py || true
+          fi
+
+      - name: Run Multi-Engine Scan Pipeline
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.verify_only != true }}
+        env:
+          PYTHONUNBUFFERED: "1"
+          NSP_THREAT_FEEDS_DB: ${{ github.workspace }}/.feeds/threat_feeds.db
+          NSP_SCAN_MODE: ${{ github.event.client_payload.scan_mode || 'full' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          MALWAREBAZAAR_API_KEY: ${{ secrets.MALWAREBAZAAR_API_KEY }}
+          METADEFENDER_API_KEY: ${{ secrets.METADEFENDER_API_KEY }}
+          HYBRID_ANALYSIS_API_KEY: ${{ secrets.HYBRID_ANALYSIS_API_KEY }}
+          OTX_API_KEY: ${{ secrets.OTX_API_KEY }}
+          TRIAGE_API_KEY: ${{ secrets.TRIAGE_API_KEY }}
+          GOOGLE_SAFE_BROWSING_API_KEY: ${{ secrets.GOOGLE_SAFE_BROWSING_API_KEY }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_SESSION_STRING: ${{ secrets.TELEGRAM_SESSION_STRING }}
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+          CLOUD_CALLBACK_SECRET: ${{ secrets.CLOUD_CALLBACK_SECRET }}
+          FILE_ID: ${{ github.event.client_payload.file_id || inputs.file_id }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id || inputs.chat_id }}
+          FILE_NAME: ${{ github.event.client_payload.file_name || inputs.file_name || 'file.bin' }}
+          FILE_UNIQUE_ID: ${{ github.event.client_payload.file_unique_id || '' }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id || inputs.message_id || '' }}
+          STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id || inputs.status_msg_id || '' }}
+          SCAN_ID: ${{ github.event.client_payload.scan_id || inputs.scan_id || '' }}
+          VAULT_URL: ${{ github.event.client_payload.vault_url || inputs.vault_url || '' }}
+          SENDER_ID: ${{ github.event.client_payload.sender_id || '' }}
+          SENDER_NAME: ${{ github.event.client_payload.sender_name || '' }}
+          CHAT_TITLE: ${{ github.event.client_payload.chat_title || '' }}
+          MESSAGE_THREAD_ID: ${{ github.event.client_payload.message_thread_id || '' }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || '' }}
+          VAULT_CALLBACK_TOKEN: ${{ github.event.client_payload.callback_token || '' }}
+          BATCH_ACTIVE: ${{ github.event.client_payload.batch_active || '0' }}
+          ARCHIVE_PASSWORD: ${{ github.event.client_payload.archive_password || inputs.archive_password || '' }}
+        run: |
+          echo "Starting scan ID: $SCAN_ID"
+          VAULT_SUBMIT_URL="$VAULT_URL" .venv/bin/python -u scan_cli.py "$FILE_ID" "$CHAT_ID" "$FILE_NAME" "$MESSAGE_ID" "$STATUS_MSG_ID" "$SCAN_ID"
+
+      - name: Never-Silent Failure Recovery & Admin Alert
+        if: ${{ failure() && (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+          CLOUD_CALLBACK_SECRET: ${{ secrets.CLOUD_CALLBACK_SECRET || '' }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || '' }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id || inputs.chat_id || '' }}
+          MESSAGE_ID: ${{ github.event.client_payload.message_id || inputs.message_id || '' }}
+          STATUS_MSG_ID: ${{ github.event.client_payload.status_msg_id || inputs.status_msg_id || '' }}
+          FILE_ID: ${{ github.event.client_payload.file_id || inputs.file_id || '' }}
+          FILE_NAME: ${{ github.event.client_payload.file_name || inputs.file_name || 'file.bin' }}
+          SCAN_ID: ${{ github.event.client_payload.scan_id || inputs.scan_id || '' }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import html, json, os, urllib.request
+
+          bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+          chat_id = os.getenv("CHAT_ID", "").strip()
+          status_msg_id = os.getenv("STATUS_MSG_ID", "").strip()
+          file_name = os.getenv("FILE_NAME", "file.bin").strip() or "file.bin"
+          admin_id = os.getenv("ADMIN_CHAT_ID", "").strip()
+          run_url = os.getenv("RUN_URL", "").strip()
+          scan_id = os.getenv("SCAN_ID", "").strip()
+
+          def tg_post(method, payload):
+              if not bot_token:
+                  return False
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{bot_token}/{method}",
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=10):
+                      return True
+              except Exception as exc:
+                  print(f"[FailureRecovery] Telegram {method} failed: {exc}")
+                  return False
+
+          if chat_id:
+              msg = (
+                  "🛡️ <b>NSP GUARD</b> · <b>ការផ្ទៀងផ្ទាត់ត្រូវបានផ្អាកបណ្ដោះអាសន្ន</b>\n"
+                  "━━━━━━━━━━━━━━━━━━━━━\n\n"
+                  "⚪ <b>Unverified · ប្រព័ន្ធស្កេន Cloud មានបញ្ហាបច្ចេកទេសបណ្ដោះអាសន្ន</b>\n\n"
+                  "<blockquote>\n"
+                  f"📄 <b>ឯកសារ:</b> <code>{html.escape(file_name)}</code>\n"
+                  "⚠️ <b>ស្ថានភាព:</b> ការស្កេនមិនទាន់បញ្ចប់ (Cloud runner error)\n"
+                  "</blockquote>\n\n"
+                  "<i>សូមកុំសន្និដ្ឋានថាឯកសារមានសុវត្ថិភាព។ សូមព្យាយាមផ្ញើឯកសារមកម្ដងទៀត។</i>"
+              )
+              updated = False
+              if status_msg_id:
+                  updated = tg_post("editMessageText", {
+                      "chat_id": int(chat_id),
+                      "message_id": int(status_msg_id),
+                      "text": msg,
+                      "parse_mode": "HTML",
+                  })
+              if not updated:
+                  tg_post("sendMessage", {
+                      "chat_id": int(chat_id),
+                      "text": msg,
+                      "parse_mode": "HTML",
+                  })
+
+          if admin_id:
+              tg_post("sendMessage", {
+                  "chat_id": int(admin_id),
+                  "text": (
+                      f"⚠️ <b>Cloud Scan Failure Alert</b>\n"
+                      f"📄 File: <code>{html.escape(file_name)}</code>\n"
+                      f"🆔 Scan ID: <code>{html.escape(scan_id or 'N/A')}</code>\n"
+                      f"🔗 <a href=\"{html.escape(run_url)}\">Open GitHub Actions Log</a>"
+                  ),
+                  "parse_mode": "HTML",
+              })
+          PY
+
+      - name: Upload Scan Result Artifact
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-result-${{ github.run_id }}
+          path: scan_results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Notify Bot Queue of Completion
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.verify_only != true) }}
+        env:
+          SCAN_ID: ${{ github.event.client_payload.scan_id || inputs.scan_id || '' }}
+          VAULT_URL: ${{ github.event.client_payload.vault_url || inputs.vault_url || '' }}
+          VAULT_CALLBACK_TOKEN: ${{ github.event.client_payload.callback_token || '' }}
+        run: |
+          if [ -n "$VAULT_URL" ] && [ -n "$SCAN_ID" ] && [ -n "$VAULT_CALLBACK_TOKEN" ]; then
+            BASE_URL="${VAULT_URL%/api/vault/submit}"
+            curl -fsS -m 5 -H "X-Cloud-Token: $VAULT_CALLBACK_TOKEN" "$BASE_URL/api/scan/done?scan_id=$SCAN_ID" || true
+          fi

@@ -1,0 +1,44 @@
+name: Scanner CI Gate
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'scan_results/**'
+      - '**.md'
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Venv Cache
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: siscan-venv-py311-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Dependencies
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --prefer-binary cryptg -r requirements.txt
+
+      - name: Validate Imports & Run Full Non-Root Test Suite
+        run: |
+          .venv/bin/python -c "import aiohttp, telethon, cryptg, yara, pefile, oletools, requests; from scanner.pipeline import scan_file_pipeline; print('Imports OK')"
+          .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v

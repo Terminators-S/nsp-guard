@@ -1,0 +1,87 @@
+name: Daily Scanner Health Canary
+
+on:
+  schedule:
+    # Daily at 01:00 UTC (08:00 Phnom Penh)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Venv Cache
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: siscan-venv-py311-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Dependencies
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --prefer-binary cryptg -r requirements.txt
+
+      - name: Verify Core Scanner & Telegram Bot API Health
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -q
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+          if not token:
+              print("TELEGRAM_BOT_TOKEN missing")
+              sys.exit(1)
+          with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getMe", timeout=10) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          if not data.get("ok"):
+              print("Telegram getMe failed:", data)
+              sys.exit(1)
+          print("Canary OK: bot @" + str(data["result"].get("username")))
+          PY
+
+      - name: Alert Admin on Canary Failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID || '' }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import html, json, os, urllib.request
+          token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+          admin_id = os.getenv("ADMIN_CHAT_ID", "").strip()
+          run_url = os.getenv("RUN_URL", "").strip()
+          if token and admin_id:
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=json.dumps({
+                      "chat_id": int(admin_id),
+                      "text": (
+                          "🚨 <b>NSP Guard Daily Health Canary FAILED</b>\n"
+                          f"🔗 <a href=\"{html.escape(run_url)}\">Inspect GitHub Actions Log</a>"
+                      ),
+                      "parse_mode": "HTML",
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=10).read()
+              except Exception:
+                  pass
+          PY
